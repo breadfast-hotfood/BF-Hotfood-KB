@@ -13,6 +13,7 @@ import { createFirestoreRest } from './firestoreRest';
 import { listCollectionDocs } from './firestoreList';
 import { publishWorkbook, loadActiveWorkbook as loadFromStore } from './kbPublish';
 import { computeKBDryRun } from './kbDiffEngine';
+import { createKBUpdateItems } from './kbUpdateItems';
 import { withoutDividerAnnotationNotes } from './notesCleanup';
 import { MAIN_ADMIN_EMAIL } from './accessPayloads';
 import type { Workbook } from '../types';
@@ -143,12 +144,21 @@ export function createLocalApi(opts: LocalApiOptions) {
       const priv = await privilege(email, token);
       if (!priv.isAdmin) return { status: 403, json: { error: 'Forbidden: only Admins can publish Knowledge Base versions.' } };
 
-      const { fileName, parsedWorkbook, explicitConfirmation } = req.body || {};
+      const { fileName, parsedWorkbook, explicitConfirmation, notificationItems } = req.body || {};
       const workbook: Workbook = parsedWorkbook;
       if (!workbook || !Array.isArray(workbook.tabs) || workbook.tabs.length === 0) return { status: 400, json: { error: 'Invalid or missing parsed workbook payload.' } };
+      if (notificationItems !== undefined && (!Array.isArray(notificationItems) || notificationItems.length > 2000 || notificationItems.some((item: any) => !item || typeof item.id !== 'string' || typeof item.title !== 'string' || typeof item.summary !== 'string'))) {
+        return { status: 400, json: { error: 'The selected update summary is invalid or too large. Review the changes and try again.' } };
+      }
+      const selectedUpdateIds: string[] = [...new Set<string>((notificationItems || []).map((item: any) => item.id as string))];
 
       let current: any;
       try { current = await loadActive(token); } catch { current = { ...opts.sample(), isSample: true }; }
+      const updateCandidates = createKBUpdateItems(current, workbook);
+      const candidateMap = new Map(updateCandidates.map(item => [item.id, item]));
+      if (selectedUpdateIds.some(id => !candidateMap.has(id))) return { status: 409, json: { error: 'The active Knowledge Base changed while you were reviewing this file. Please upload it again to review the latest changes.' } };
+      const safeNotificationItems = selectedUpdateIds.map(id => candidateMap.get(id)!);
+      if (new TextEncoder().encode(JSON.stringify(safeNotificationItems)).length > 700 * 1024) return { status: 400, json: { error: 'The selected update summary is too large to publish. Select fewer changes to announce.' } };
       const dry = computeKBDryRun(current, workbook);
       if (dry.requiresExplicitConfirmation && explicitConfirmation !== true) {
         return { status: 400, json: { error: 'Explicit confirmation required before publishing.', requiresExplicitConfirmation: true, confirmationWarnings: dry.confirmationWarnings, missingTabs: dry.missingTabs, largeDecreaseDetected: dry.largeDecreaseDetected } };
@@ -163,7 +173,7 @@ export function createLocalApi(opts: LocalApiOptions) {
         }
       } catch { /* non-blocking */ }
 
-      const pub = await publishWorkbook({ fs, token, workbook, fileName: fileName || workbook.fileName, actor: { uid, email, name: decoded.name || '' }, now: () => now().toISOString() });
+      const pub = await publishWorkbook({ fs, token, workbook, fileName: fileName || workbook.fileName, actor: { uid, email, name: decoded.name || '' }, notificationItems: safeNotificationItems, now: () => now().toISOString() });
       if (!pub.ok) return { status: 500, json: { error: pub.error || 'Publishing failed.', details: pub.details } };
 
       await audit(uid, email, 'KB_VERSION_PUBLISHED', { versionId: pub.versionId, fileName: fileName || workbook.fileName, totalTabs: workbook.tabs.length, totalRecords: pub.totalRecords, totalChunks: pub.totalChunks, versionChecksum: pub.versionChecksum }, token);

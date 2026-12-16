@@ -1,5 +1,6 @@
 import { buildChunks, assembleTabs, verifyChunks, sha256Hex, MAX_CHUNK_BYTE_SIZE } from './kbChunks';
 import type { FirestoreRest } from './firestoreRest';
+import type { KBUpdateItem } from './kbUpdateItems';
 
 export class KBLoadError extends Error {
   status = 503;
@@ -14,6 +15,7 @@ export interface PublishInput {
   actor: { uid: string; email: string; name?: string };
   versionId?: string;
   now?: () => string;
+  notificationItems?: KBUpdateItem[];
 }
 export interface PublishResult {
   ok: boolean;
@@ -78,12 +80,26 @@ export async function publishWorkbook(inp: PublishInput): Promise<PublishResult>
     return { ok: false, versionId, totalChunks: chunks.length, totalRecords, error: `Publish aborted, live data unchanged. ${reason}`, details: { expected: chunks.length, readBack: read.chunks.length, failures: read.failures, problems: verdict.problems } };
   }
 
-  // STAGE 3: activate (only now does /meta/kb change)
-  await fs.write('meta/kb', {
-    activeVersionId: versionId, fileName, publishedAt: nowIso, publishedBy: actor.email, publishedByName: actor.name || '', totalTabs: workbook.tabs.length,
-    totalRecords, totalChunks: chunks.length, versionChecksum,
-  }, token);
-  await fs.write(`kbVersions/${versionId}`, { status: 'active' }, token, { merge: true });
+  // STAGE 3: atomically activate the version and publish its selected update notice.
+  let commitResult;
+  try {
+    commitResult = await fs.activateVersion({
+      versionId, fileName, publishedAt: nowIso, publishedBy: actor.email, publishedByName: actor.name || '',
+      totalTabs: workbook.tabs.length, totalRecords, totalChunks: chunks.length, versionChecksum,
+      notificationItems: inp.notificationItems || [],
+    }, token);
+  } catch (e: any) {
+    commitResult = { ok: false, status: 0, errorText: e?.message || String(e) };
+  }
+  if (!commitResult.ok) {
+    const reason = `Activation failed: ${commitResult.errorText || `HTTP ${commitResult.status}`}`;
+    const definitelyRejected = commitResult.status >= 400 && commitResult.status < 500 && commitResult.status !== 408;
+    if (definitelyRejected) {
+      await discardStaged(fs, token, versionId, ids, reason);
+      return { ok: false, versionId, totalChunks: chunks.length, totalRecords, error: `Publish aborted; the active Knowledge Base was not changed. ${reason}` };
+    }
+    return { ok: false, versionId, totalChunks: chunks.length, totalRecords, error: `Firestore did not confirm whether activation completed. The staged data was kept intact to protect the active Knowledge Base. Check the active version before retrying. ${reason}` };
+  }
 
   // STAGE 4: retention (non-fatal). Needs "list" on kbVersions; if the rules refuse it, publishing still succeeds.
   try {

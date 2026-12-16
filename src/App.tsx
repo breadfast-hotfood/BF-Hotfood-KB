@@ -5,7 +5,7 @@ import {
   signOut,
   User as FirebaseUser,
 } from 'firebase/auth';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { collection, doc, onSnapshot, setDoc } from 'firebase/firestore';
 import { auth, db, googleProvider, testConnection } from './firebase';
 import { AuthUser, AuthStatus, Workbook, Tab, RecordItem, SearchResult } from './types';
 import { UnauthorizedView } from './components/UnauthorizedView';
@@ -18,6 +18,7 @@ import { registerOrUpdateMember } from './utils/adminManagementRest';
 import { MAIN_ADMIN_EMAIL } from './utils/accessPayloads';
 import { defaultSearchScope } from './utils/searchScope';
 import { tabLabel } from './utils/tabLabel';
+import { formatChangedFieldNames } from './utils/kbUpdateItems';
 import { fetchSession, fetchActiveKb } from './utils/session';
 import { createPointerWatcher } from './utils/pointerWatcher';
 import {
@@ -41,11 +42,87 @@ import {
   FolderOpen,
   Check,
   ChevronRight,
+  ChevronDown,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
 
 const THEME_KEY = 'kb-theme';
 const BOOTSTRAP_EMAIL = MAIN_ADMIN_EMAIL;
+
+function updateItemDescription(item: any): { tabName: string; summary: string } {
+  const compactSummary = (value: string) => {
+    const changed = value.match(/^Changed:\s*([\s\S]*)$/);
+    if (!changed) return value;
+    const suffix = changed[1].match(/\s+and (\d+) more\.?$/);
+    const body = changed[1].replace(/\s+and \d+ more\.?$/, '').replace(/[.]\s*$/, '');
+    const fields = body.split(/,\s*/).filter(Boolean);
+    return `Changed: ${formatChangedFieldNames(fields)}${suffix ? ` and ${suffix[1]} more` : ''}`;
+  };
+  if (item.tabName) {
+    const summary = String(item.summary || '');
+    return { tabName: String(item.tabName), summary: compactSummary(summary) };
+  }
+  const summary = String(item.summary || '');
+  const changedIn = summary.match(/^Changed in (.+?):\s*([\s\S]*)$/);
+  if (changedIn) return { tabName: changedIn[1], summary: compactSummary(`Changed: ${changedIn[2]}`) };
+  const tabItem = String(item.title || '').match(/^(?:New tab added|Tab removed|Display updated):\s*(.+)$/);
+  if (tabItem) return { tabName: tabItem[1], summary };
+  const legacy = summary.match(/^([^:]+):\s*([\s\S]*)$/);
+  return legacy ? { tabName: legacy[1], summary: compactSummary(`Changed: ${legacy[2]}`) } : { tabName: '', summary };
+}
+
+function updateItemTitle(item: any): string {
+  return String(item.title || 'Knowledge Base change').replace(/\brow-(\d+)\b/gi, 'Row $1');
+}
+
+function splitUpdateTitle(title: string): { prefix: string; name: string } {
+  const match = title.match(/^([^:]+):\s*(.+)$/);
+  return match ? { prefix: `${match[1]}:`, name: match[2] } : { prefix: '', name: title };
+}
+
+function groupUpdateItems(items: any[]) {
+  const groups: { key: string; tabName: string; items: { item: any; summary: string }[] }[] = [];
+  for (const item of items) {
+    const description = updateItemDescription(item);
+    const tabName = description.tabName || 'General updates';
+    const key = description.tabName || '__general';
+    let group = groups.find(candidate => candidate.key === key);
+    if (!group) {
+      group = { key, tabName, items: [] };
+      groups.push(group);
+    }
+    group.items.push({ item, summary: description.summary });
+  }
+  return groups;
+}
+
+function playUpdateChime() {
+  try {
+    const AudioContextClass = window.AudioContext;
+    if (!AudioContextClass) return;
+    const context = new AudioContextClass();
+    if (context.state === 'suspended') void context.resume().catch(() => {});
+    const now = context.currentTime;
+    [880, 1174.66].forEach((frequency, index) => {
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      const start = now + index * 0.11;
+      oscillator.type = 'sine';
+      oscillator.frequency.value = frequency;
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.075, start + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.32);
+      oscillator.connect(gain);
+      gain.connect(context.destination);
+      oscillator.start(start);
+      oscillator.stop(start + 0.34);
+    });
+    window.setTimeout(() => { void context.close(); }, 600);
+  } catch {
+    // The browser may block audio until the user interacts with the page.
+  }
+}
 
 export default function App() {
   // Theme state
@@ -84,6 +161,14 @@ export default function App() {
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
   const [openRecord, setOpenRecord] = useState<RecordItem | null>(null);
   const [notesOpen, setNotesOpen] = useState<boolean>(false);
+  const [kbUpdates, setKbUpdates] = useState<any[]>([]);
+  const [acknowledgedUpdateIds, setAcknowledgedUpdateIds] = useState<string[]>([]);
+  const [updateNoticesReady, setUpdateNoticesReady] = useState(false);
+  const [acknowledgementsReady, setAcknowledgementsReady] = useState(false);
+  const [savingAcknowledgement, setSavingAcknowledgement] = useState(false);
+  const [expandedUpdateVersion, setExpandedUpdateVersion] = useState<string | null>(null);
+  const [expandedUpdateGroup, setExpandedUpdateGroup] = useState<string | null>(null);
+  const updateNoticesLoadedRef = useRef(false);
 
   // Toast state
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -279,6 +364,60 @@ export default function App() {
 
     return () => cleanups.forEach(fn => fn());
   }, [authStatus, currentUser?.email]);
+
+  // Each version keeps its own immutable announcement; acknowledgements belong only to this user.
+  useEffect(() => {
+    if (authStatus !== 'authorized' || !currentUser?.uid) {
+      setKbUpdates([]);
+      setAcknowledgedUpdateIds([]);
+      setUpdateNoticesReady(false);
+      setAcknowledgementsReady(false);
+      updateNoticesLoadedRef.current = false;
+      return;
+    }
+    setUpdateNoticesReady(false);
+    setAcknowledgementsReady(false);
+    updateNoticesLoadedRef.current = false;
+    const updateUnsub = onSnapshot(collection(db, 'kbUpdates'), snapshot => {
+      setKbUpdates(snapshot.docs.map(item => ({ id: item.id, ...item.data() })));
+      if (!updateNoticesLoadedRef.current) {
+        if (!snapshot.metadata.fromCache) {
+          updateNoticesLoadedRef.current = true;
+          setUpdateNoticesReady(true);
+        }
+      } else if (snapshot.docChanges().some(change => change.type === 'added')) {
+        playUpdateChime();
+      }
+    }, error => console.warn('KB update notice listener:', error.code || error.message));
+    const ackUnsub = onSnapshot(collection(db, 'kbUpdateAcks', currentUser.uid, 'versions'), snapshot => {
+      setAcknowledgedUpdateIds(snapshot.docs.map(item => item.id));
+      if (!snapshot.metadata.fromCache) setAcknowledgementsReady(true);
+    }, error => console.warn('KB update acknowledgement listener:', error.code || error.message));
+    return () => { updateUnsub(); ackUnsub(); };
+  }, [authStatus, currentUser?.uid]);
+
+  const pendingKBUpdates = authStatus === 'authorized' && currentUser?.uid && updateNoticesReady && acknowledgementsReady ? kbUpdates
+    .filter(update => !acknowledgedUpdateIds.includes(update.id) && Array.isArray(update.items) && update.items.length > 0)
+    .sort((a, b) => String(a.publishedAt || '').localeCompare(String(b.publishedAt || ''))) : [];
+  const visibleKBUpdate = pendingKBUpdates[0];
+  const updateGroups = visibleKBUpdate ? groupUpdateItems(visibleKBUpdate.items) : [];
+  const openUpdateGroup = expandedUpdateVersion === visibleKBUpdate?.id
+    ? expandedUpdateGroup
+    : updateGroups[0]?.key || null;
+  const namedTabCount = updateGroups.filter(group => group.key !== '__general').length;
+  const acknowledgeKBUpdate = async () => {
+    if (!visibleKBUpdate || !currentUser || savingAcknowledgement) return;
+    setSavingAcknowledgement(true);
+    try {
+      await setDoc(doc(db, 'kbUpdateAcks', currentUser.uid, 'versions', visibleKBUpdate.id), { acknowledgedAt: new Date().toISOString() });
+      setAcknowledgedUpdateIds(ids => ids.includes(visibleKBUpdate.id) ? ids : [...ids, visibleKBUpdate.id]);
+    } catch (error) {
+      console.error('Could not save KB update acknowledgement:', error);
+      showToast('Could not save acknowledgement. Please try again.');
+    } finally {
+      setSavingAcknowledgement(false);
+    }
+  };
 
   // Close the Administration Center if the user stops being an Admin while it is open
   const hasAdminRole = currentUser?.role === 'Admin' || currentUser?.role === 'Main Admin';
@@ -879,6 +1018,44 @@ export default function App() {
         notes={activeKB?.importantNotes || []}
         onClose={() => setNotesOpen(false)}
       />
+
+      {visibleKBUpdate && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm" role="presentation">
+          <section role="dialog" aria-modal="true" aria-labelledby="kb-update-title" className="kb-update-dialog w-full max-w-xl overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--panel)] shadow-2xl">
+            <div className="border-b border-[var(--line)] bg-[var(--accent-dim)]/60 px-6 py-5">
+              <div className="mb-2 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-[var(--accent)]"><Sparkles className="h-5 w-5" /><span className="text-[11px] font-bold uppercase tracking-[0.16em]">Knowledge Base update</span></div>
+              </div>
+              <h2 id="kb-update-title" className="text-xl font-bold text-[var(--text)]">{visibleKBUpdate.title || 'Knowledge Base updated'}</h2>
+              <p className="mt-1 text-xs text-[var(--muted)]">{visibleKBUpdate.fileName} · {new Date(visibleKBUpdate.publishedAt).toLocaleDateString()}</p>
+              <p className="mt-2 text-xs font-medium text-[var(--muted)]">{namedTabCount ? `${namedTabCount} ${namedTabCount === 1 ? 'tab' : 'tabs'}` : 'General updates'} · {visibleKBUpdate.items.length} {visibleKBUpdate.items.length === 1 ? 'change' : 'changes'}</p>
+            </div>
+            <div className="max-h-[55vh] overflow-y-auto p-5">
+              <div className="flex flex-wrap gap-2 border-b border-[var(--line)] pb-3" aria-label="Changed tabs">
+                {updateGroups.map(group => {
+                  const isOpen = openUpdateGroup === group.key;
+                  return <button key={group.key} type="button" aria-expanded={isOpen} aria-controls={`kb-update-group-${encodeURIComponent(group.key)}`} onClick={() => { setExpandedUpdateVersion(visibleKBUpdate.id); setExpandedUpdateGroup(isOpen ? null : group.key); }} className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-left text-xs transition-colors ${isOpen ? 'border-[var(--accent)]/40 bg-[var(--accent-dim)] text-[var(--accent)]' : 'border-[var(--line)] bg-[var(--panel)] text-[var(--muted)] hover:bg-[var(--accent-dim)]/50'}`}>
+                    <span className="font-bold">{group.tabName}</span><span className="rounded-full bg-black/5 px-1.5 py-0.5 text-[10px] font-semibold dark:bg-white/10">{group.items.length}</span><ChevronDown className={`h-3.5 w-3.5 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+                  </button>;
+                })}
+              </div>
+              {updateGroups.map(group => openUpdateGroup === group.key && (
+                <div id={`kb-update-group-${encodeURIComponent(group.key)}`} key={group.key} className="space-y-2 pt-3">
+                  {group.items.map(({ item, summary }, index) => (
+                    <article key={`${item.id || item.title}-${index}`} className="rounded-xl border border-[var(--line)] bg-[var(--panel-2)] px-4 py-3">
+                      <h3 className="text-sm font-semibold text-[var(--text)]">{(() => { const title = splitUpdateTitle(updateItemTitle(item)); return <>{title.prefix && <span>{title.prefix} </span>}<span className="font-bold text-[var(--accent)]">{title.name}</span></>; })()}</h3>
+                      <p className="mt-1 text-xs leading-relaxed text-[var(--muted)]">{(() => { const changed = summary.match(/^Changed:\s*(.+)$/); return changed ? <><span>Changed: </span><strong className="font-bold text-[var(--text)]">{changed[1]}</strong></> : summary; })()}</p>
+                    </article>
+                  ))}
+                </div>
+              ))}
+            </div>
+            <div className="flex justify-end border-t border-[var(--line)] p-4">
+              <button type="button" onClick={() => void acknowledgeKBUpdate()} disabled={savingAcknowledgement} className="btn primary inline-flex items-center gap-2 disabled:cursor-wait disabled:opacity-60"><Check className="h-4 w-4" />{savingAcknowledgement ? 'Saving…' : 'Acknowledged'}</button>
+            </div>
+          </section>
+        </div>
+      )}
 
       {/* Admin Panel Modal */}
       {currentUser && adminPanelOpen && (

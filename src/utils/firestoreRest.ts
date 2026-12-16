@@ -64,6 +64,12 @@ export interface CommitResult {
   errorText?: string;
 }
 
+export interface ActivateVersionInput {
+  versionId: string; fileName: string; publishedAt: string; publishedBy: string; publishedByName: string;
+  totalTabs: number; totalRecords: number; totalChunks: number; versionChecksum: string;
+  notificationItems: { id: string; title: string; summary: string }[];
+}
+
 export function createFirestoreRest(cfg: { projectId: string; databaseId: string }, fetchImpl: typeof fetch = fetch) {
   const base = `https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/${cfg.databaseId}/documents`;
   const auth = (t: string) => ({ Authorization: `Bearer ${t}` });
@@ -143,6 +149,33 @@ export function createFirestoreRest(cfg: { projectId: string; databaseId: string
     }
   }
 
+  async function activateVersion(input: ActivateVersionInput, token: string): Promise<CommitResult> {
+    const resourceBase = `projects/${cfg.projectId}/databases/${cfg.databaseId}/documents`;
+    const versionName = `${resourceBase}/kbVersions/${input.versionId}`;
+    const pointerName = `${resourceBase}/meta/kb`;
+    const versionFields = { status: toFirestoreValue('active') };
+    const pointer = {
+      activeVersionId: input.versionId, fileName: input.fileName, publishedAt: input.publishedAt,
+      publishedBy: input.publishedBy, publishedByName: input.publishedByName, totalTabs: input.totalTabs,
+      totalRecords: input.totalRecords, totalChunks: input.totalChunks, versionChecksum: input.versionChecksum,
+    };
+    const writes: CommitWriteOp[] = [
+      { update: { name: versionName, fields: versionFields }, updateMask: { fieldPaths: ['status'] }, currentDocument: { exists: true } },
+      { update: { name: pointerName, fields: Object.fromEntries(Object.entries(pointer).map(([k, v]) => [k, toFirestoreValue(v)])) } },
+    ];
+    if (input.notificationItems.length) {
+      const notice = {
+        versionId: input.versionId, fileName: input.fileName, publishedAt: input.publishedAt,
+        title: 'Knowledge Base updated', items: input.notificationItems,
+      };
+      writes.push({
+        update: { name: `${resourceBase}/kbUpdates/${input.versionId}`, fields: Object.fromEntries(Object.entries(notice).map(([k, v]) => [k, toFirestoreValue(v)])) },
+        currentDocument: { exists: false },
+      });
+    }
+    return commit(writes, token);
+  }
+
   async function readChunksByIds(versionId: string, chunkIds: string[], token: string, concurrency = 4): Promise<ChunkReadResult> {
     const slots: (Record<string, any> | undefined)[] = new Array(chunkIds.length);
     const failures: ChunkReadResult['failures'] = [];
@@ -173,7 +206,7 @@ export function createFirestoreRest(cfg: { projectId: string; databaseId: string
     });
   }
 
-  return { write, get, del, commit, readChunksByIds, listCollection };
+  return { write, get, del, commit, activateVersion, readChunksByIds, listCollection };
 }
 
 export type FirestoreRest = ReturnType<typeof createFirestoreRest>;

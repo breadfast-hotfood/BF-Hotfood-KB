@@ -8,6 +8,7 @@ import { useBackdropClose } from '../utils/backdropClose';
 import { orderVersions, visibleVersions, deletableVersions, isDeletable, canRollback } from '../utils/versionList';
 import { BlockedEmailsTab } from './BlockedEmailsTab';
 import { RulesSelfTestPanel } from './RulesSelfTestPanel';
+import { createKBUpdateItems } from '../utils/kbUpdateItems';
 
 interface AdminPanelProps {
   currentUser: AuthUser;
@@ -66,6 +67,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [parsedWorkbook, setParsedWorkbook] = useState<Workbook | null>(null);
   const [isAnalyzingDryRun, setIsAnalyzingDryRun] = useState<boolean>(false);
   const [dryRunReport, setDryRunReport] = useState<DryRunReport | null>(null);
+  const [comparisonWorkbook, setComparisonWorkbook] = useState<Workbook | null>(null);
+  const [selectedUpdateIds, setSelectedUpdateIds] = useState<string[]>([]);
   const [explicitConfirmationChecked, setExplicitConfirmationChecked] = useState<boolean>(false);
 
   const [isPublishing, setIsPublishing] = useState<boolean>(false);
@@ -77,6 +80,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [deletingAll, setDeletingAll] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const updateItems = parsedWorkbook ? createKBUpdateItems(comparisonWorkbook, parsedWorkbook) : [];
 
   // Fetch version history when tab is opened
   useEffect(() => {
@@ -158,6 +162,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
           // Compute and show dry run in the browser
           const report = computeKBDryRun(currentWb, parsed);
+          setComparisonWorkbook(currentWb);
+          setSelectedUpdateIds(createKBUpdateItems(currentWb, parsed).map(item => item.id));
           setDryRunReport(report);
         } catch (err: any) {
           setActionError('Spreadsheet parse error: ' + (err.message || err));
@@ -202,6 +208,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           fileName: selectedFile.name,
           parsedWorkbook,
           explicitConfirmation: explicitConfirmationChecked,
+          notificationItems: createKBUpdateItems(comparisonWorkbook, parsedWorkbook).filter(item => selectedUpdateIds.includes(item.id)),
         }),
       });
 
@@ -211,6 +218,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setSelectedFile(null);
         setParsedWorkbook(null);
         setDryRunReport(null);
+        setComparisonWorkbook(null);
+        setSelectedUpdateIds([]);
         if (fileInputRef.current) fileInputRef.current.value = '';
         fetchVersions();
         if (onWorkbookUpdated && data.tabs) {
@@ -231,6 +240,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleCancelDryRun = () => {
     setDryRunReport(null);
+    setComparisonWorkbook(null);
+    setSelectedUpdateIds([]);
     setSelectedFile(null);
     setParsedWorkbook(null);
     setExplicitConfirmationChecked(false);
@@ -587,6 +598,26 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <span className="text-sm font-bold text-[var(--red)]">{dryRunReport.overallRejected}</span>
                       </div>
                     </div>
+
+                    <section className="rounded-lg border border-[var(--line)] bg-[var(--panel-2)] p-3 space-y-2">
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <h5 className="text-xs font-bold text-[var(--text)]">Changes to announce</h5>
+                          <p className="text-[11px] text-[var(--muted)]">Selected changes will be shown to users after publishing. Unselected changes still apply.</p>
+                        </div>
+                        {updateItems.length > 0 && <button type="button" className="text-[11px] text-[var(--accent)] hover:underline shrink-0" onClick={() => setSelectedUpdateIds(selectedUpdateIds.length === updateItems.length ? [] : updateItems.map(item => item.id))}>{selectedUpdateIds.length === updateItems.length ? 'Clear all' : 'Select all'}</button>}
+                      </div>
+                      {updateItems.length ? (
+                        <div className="max-h-48 overflow-y-auto divide-y divide-[var(--line)] rounded-md border border-[var(--line)] bg-[var(--panel)]">
+                          {updateItems.map(item => (
+                            <label key={item.id} className="flex items-start gap-2.5 p-2.5 cursor-pointer hover:bg-[var(--accent-dim)]/40">
+                              <input type="checkbox" checked={selectedUpdateIds.includes(item.id)} onChange={event => setSelectedUpdateIds(ids => event.target.checked ? [...ids, item.id] : ids.filter(id => id !== item.id))} className="mt-0.5 accent-[var(--accent)]" />
+                              <span className="min-w-0"><span className="block text-xs font-semibold text-[var(--text)]">{item.title}</span><span className="block text-[11px] text-[var(--muted)]">{item.summary}</span></span>
+                            </label>
+                          ))}
+                        </div>
+                      ) : <p className="text-[11px] text-[var(--muted)]">No changes were detected for the update notice.</p>}
+                    </section>
 
                     {/* Warnings & Missing Tabs Banner */}
                     {dryRunReport.requiresExplicitConfirmation && (

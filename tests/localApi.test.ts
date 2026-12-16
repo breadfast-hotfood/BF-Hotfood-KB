@@ -3,6 +3,7 @@ import { createLocalApi, installFetchInterceptor, decodeJwtPayload } from '../sr
 import { SAMPLE_KB } from '../src/utils/sampleKb';
 import { toFirestoreValue, fromFirestoreValue } from '../src/utils/firestoreRest';
 import { clearWorkbookCache } from '../src/utils/kbPublish';
+import { createKBUpdateItems } from '../src/utils/kbUpdateItems';
 
 // ---------- fake Firestore REST (documents, list via runQuery, optional 403 injection) ----------
 type Deny = (method: string, path: string) => boolean;
@@ -16,6 +17,17 @@ function fakeFirestore(deny: Deny = () => false) {
     const idx = u.pathname.indexOf(base);
     const path = decodeURIComponent(u.pathname.slice(idx + base.length));
     const method = init.method || 'GET';
+    if (url.includes(':commit')) {
+      const writes = JSON.parse(init.body).writes;
+      for (const write of writes) {
+        if (!write.update) continue;
+        const docPath = decodeURIComponent(write.update.name.split('/documents/')[1]);
+        if (write.currentDocument?.exists === false && docs.has(docPath)) return R(409, { error: { message: 'Document already exists.' } });
+        const incoming = Object.fromEntries(Object.entries(write.update.fields).map(([k, v]) => [k, fromFirestoreValue(v)]));
+        docs.set(docPath, write.updateMask ? { ...(docs.get(docPath) || {}), ...incoming } : incoming);
+      }
+      return R(200, { writeResults: writes.map(() => ({})) });
+    }
     if (url.includes(':runQuery')) {
       const col = JSON.parse(init.body).structuredQuery.from[0].collectionId;
       if (deny('LIST', col)) return R(403, { error: { message: 'denied' } });
@@ -121,6 +133,17 @@ let n = 0; const ok = (m: string) => { n++; console.log('  ✓', m); };
   assert.ok([...fk.docs.keys()].some((k) => k.startsWith('auditLogs/')), 'audit log written');
   const act = await call('GET', '/api/kb/active', tok('user@breadfast.com'));
   assert.equal(act.json.isSample, false); assert.deepEqual(act.json.tabs.map((t: any) => t.name), ['Tab A', 'Tab B']); assert.equal(act.json.tabs[0].kb.records.length, 8);
+  const currentWb = wbOf(['Tab A', 'Tab B']);
+  const nextWb = wbOf(['Tab A', 'Tab B'], 9);
+  const candidates = createKBUpdateItems(currentWb, nextWb);
+  const selected = candidates[0];
+  const announced = await call('POST', '/api/kb/upload', tok(MAIN), { fileName: 'kb-updated.xlsx', parsedWorkbook: nextWb, notificationItems: [selected] });
+  assert.equal(announced.status, 200, JSON.stringify(announced.json));
+  const activeId = fk.docs.get('meta/kb')!.activeVersionId as string;
+  assert.deepEqual(fk.docs.get(`kbUpdates/${activeId}`)!.items, [selected]);
+  const stale = await call('POST', '/api/kb/upload', tok(MAIN), { fileName: 'stale.xlsx', parsedWorkbook: nextWb, notificationItems: [{ id: 'not-a-current-change', title: 'x', summary: 'x' }] });
+  assert.equal(stale.status, 409);
+  assert.equal(fk.docs.get('meta/kb')!.activeVersionId, activeId, 'a stale preview must not publish');
   ok('only admins can publish; a published KB is served to every company user, tabs and records intact; audit log written');
 }
 // 7. explicit confirmation when a tab is missing

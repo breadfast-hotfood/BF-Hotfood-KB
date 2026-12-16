@@ -4,7 +4,7 @@ import { createFirestoreRest, toFirestoreValue, fromFirestoreValue } from '../sr
 import { publishWorkbook, loadActiveWorkbook, clearWorkbookCache, KBLoadError } from '../src/utils/kbPublish';
 
 // ---------- In-memory fake of the Firestore REST API (same semantics as the real one) ----------
-interface Opts { dropChunk?: string; corruptChunk?: string; forbidGet?: boolean; forbidListChunks?: boolean; forbidListVersions?: boolean }
+interface Opts { dropChunk?: string; corruptChunk?: string; forbidGet?: boolean; forbidListChunks?: boolean; forbidListVersions?: boolean; failCommit?: boolean }
 function fakeFirestore(opts: Opts = {}) {
   const docs = new Map<string, Record<string, any>>();
   const base = 'https://firestore.googleapis.com/v1/projects/p/databases/db/documents/';
@@ -16,6 +16,18 @@ function fakeFirestore(opts: Opts = {}) {
     const isDoc = path.split('/').length % 2 === 0;
     const R = (status: number, body: any = {}) => ({ ok: status < 300, status, statusText: String(status), json: async () => body, text: async () => JSON.stringify(body) }) as any;
     log.push(`${method} ${path}${u.search ? ' ' + u.search.slice(0, 40) : ''}`);
+    if (u.pathname.endsWith('/documents:commit')) {
+      if (opts.failCommit) return R(500, { error: { message: 'Temporary commit failure.' } });
+      const writes = JSON.parse(init.body).writes;
+      for (const write of writes) {
+        if (!write.update) continue;
+        const docPath = decodeURIComponent(write.update.name.split('/documents/')[1]);
+        if (write.currentDocument?.exists === false && docs.has(docPath)) return R(409, { error: { message: 'Document already exists.' } });
+        const incoming = Object.fromEntries(Object.entries(write.update.fields).map(([k, v]) => [k, fromFirestoreValue(v)]));
+        docs.set(docPath, write.updateMask ? { ...(docs.get(docPath) || {}), ...incoming } : incoming);
+      }
+      return R(200, { writeResults: writes.map(() => ({})) });
+    }
     if (!isDoc) { // LIST
       if ((/\/chunks$/.test(path) && opts.forbidListChunks) || (path === 'kbVersions' && opts.forbidListVersions)) return R(403, { error: { message: 'Missing or insufficient permissions.' } });
       const prefix = path + '/';
@@ -86,9 +98,10 @@ let passed = 0; const ok = (name: string) => { passed++; console.log('  ✓', na
   clearWorkbookCache();
   const fk = fakeFirestore({ forbidListChunks: true }); const fs = createFirestoreRest(cfg, fk.fetch);
   const wb = realistic();
-  const r = await publishWorkbook({ fs, token: 't', workbook: wb, actor, versionId: 'v-1' });
+  const r = await publishWorkbook({ fs, token: 't', workbook: wb, actor, versionId: 'v-1', notificationItems: [{ id: 'tab-added:announcements', title: 'New tab added', tabName: 'Announcements', summary: 'This sheet is now available.' }] });
   assert.equal(r.ok, true, r.error);
   assert.equal(fk.docs.get('meta/kb')!.activeVersionId, 'v-1');
+  assert.deepEqual(fk.docs.get('kbUpdates/v-1')!.items, [{ id: 'tab-added:announcements', title: 'New tab added', tabName: 'Announcements', summary: 'This sheet is now available.' }]);
   const v = fk.docs.get('kbVersions/v-1')!;
   assert.equal(v.status, 'active'); assert.equal(v.versionId, 'v-1'); assert.equal(v.totalChunks, r.totalChunks); assert.ok(v.chunkChecksums && v.fileName);
   assert.ok(!fk.log.some((l) => l.startsWith('GET kbVersions/v-1/chunks ')), 'must never LIST the chunks collection');
@@ -96,6 +109,17 @@ let passed = 0; const ok = (name: string) => { passed++; console.log('  ✓', na
   assert.equal(loaded.isSample, false); assert.equal(loaded.tabs.length, 9);
   assert.deepEqual(loaded.tabs.map(norm), wb.tabs.map(norm));
   ok('publishes and loads with LIST forbidden (403), version doc keeps all fields after activation');
+}
+
+// An ambiguous activation response must preserve staged chunks in case Firestore committed before the connection failed.
+{
+  const fk = fakeFirestore({ failCommit: true }); const fs = createFirestoreRest(cfg, fk.fetch);
+  const r = await publishWorkbook({ fs, token: 't', workbook: realistic(), actor, versionId: 'v-activation-uncertain' });
+  assert.equal(r.ok, false); assert.match(r.error!, /did not confirm/i);
+  assert.equal(fk.docs.has('meta/kb'), false);
+  assert.equal(fk.docs.get('kbVersions/v-activation-uncertain')!.status, 'staging');
+  assert.ok([...fk.docs.keys()].some(k => k.startsWith('kbVersions/v-activation-uncertain/chunks/')));
+  ok('ambiguous activation failure preserves staged chunks and does not change the active pointer');
 }
 
 // 3. a silently lost chunk write aborts the publish, live data unchanged, staged chunks cleaned

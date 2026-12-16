@@ -73,6 +73,29 @@ service cloud.firestore {
       }
     }
 
+    // Immutable per-version user announcements. Acknowledgements are stored separately per user.
+    match /kbUpdates/{versionId} {
+      allow get, list: if isMember();
+      allow create: if isAdmin()
+        && request.resource.data.versionId == versionId
+        && request.resource.data.items is list
+        && request.resource.data.items.size() > 0;
+      allow update, delete: if false;
+    }
+
+    match /kbUpdateAcks/{uid}/versions/{versionId} {
+      allow get, list: if isMember() && request.auth.uid == uid;
+      allow create: if isMember()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['acknowledgedAt'])
+        && request.resource.data.acknowledgedAt is string;
+      allow update: if isMember()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['acknowledgedAt'])
+        && request.resource.data.acknowledgedAt is string;
+      allow delete: if false;
+    }
+
     // ------------------------------------------------------------------
     // members/{email}: every company user registers THEIR OWN record when they sign in.
     // It exists only so admins can pick people to promote. It grants no access and no role.
