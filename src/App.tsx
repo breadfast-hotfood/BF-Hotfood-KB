@@ -14,6 +14,7 @@ import { Drawer } from './components/Drawer';
 import { NotesModal } from './components/NotesModal';
 import { TableView } from './components/TableView';
 import { AdminPanel } from './components/AdminPanel';
+import { LoadingScreen } from './components/LoadingScreen';
 import { registerOrUpdateMember } from './utils/adminManagementRest';
 import { MAIN_ADMIN_EMAIL } from './utils/accessPayloads';
 import { defaultSearchScope } from './utils/searchScope';
@@ -702,10 +703,7 @@ export default function App() {
     return (
       <div className="app-root">
         {renderTopBar()}
-        <div className="flex-1 flex flex-col items-center justify-center p-8 text-[var(--muted)]">
-          <div className="w-10 h-10 border-3 border-[var(--accent)] border-t-transparent rounded-full animate-spin mb-4" />
-          <p className="text-sm font-medium">Verifying access authorization...</p>
-        </div>
+        <LoadingScreen title="Checking your access" detail="Connecting securely to your Breadfast workspace" />
       </div>
     );
   }
@@ -856,10 +854,7 @@ export default function App() {
         {/* Main Content Area */}
         <main className="main-content">
           {kbLoading && (
-            <div className="text-center py-12 text-[var(--muted)]">
-              <div className="w-8 h-8 border-2 border-[var(--accent)] border-t-transparent rounded-full animate-spin mx-auto mb-3" />
-              <p className="text-xs">Loading knowledge base records...</p>
-            </div>
+            <LoadingScreen compact title="Preparing your knowledge base" detail="Gathering the latest cases and guidance" />
           )}
 
           {!kbLoading && !workbook && kbError && (
