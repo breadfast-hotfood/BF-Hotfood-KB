@@ -252,6 +252,7 @@ export default function App() {
 
     const email = (fbUser.email || '').trim().toLowerCase();
     setCurrentUser(session.user);
+    if (!workbookRef.current) setKbLoading(true);
     setAuthStatus('authorized');
 
     try {
@@ -555,7 +556,7 @@ export default function App() {
   };
 
   // Top bar component
-  const renderTopBar = () => {
+  const renderTopBar = (loading = false) => {
     const count = tabIsTable ? tableMatchesCount : searchResults.length;
     const isAdminUser = currentUser?.role === 'Admin' || currentUser?.role === 'Main Admin';
 
@@ -633,7 +634,7 @@ export default function App() {
         {/* Action Controls */}
         <div className="topbar-actions">
           {/* Admin Center Button (Visible only to Admin / Main Admin) */}
-          {authStatus === 'authorized' && isAdminUser && (
+        {!loading && authStatus === 'authorized' && isAdminUser && (
             <button
               onClick={() => setAdminPanelOpen(true)}
               className="btn primary text-xs !py-1.5 !px-3 font-bold"
@@ -655,7 +656,7 @@ export default function App() {
           </button>
 
           {/* Important Notes */}
-          {authStatus === 'authorized' && activeKB && activeKB.importantNotes.length > 0 && (
+          {!loading && authStatus === 'authorized' && activeKB && activeKB.importantNotes.length > 0 && (
             <button
               onClick={() => setNotesOpen(true)}
               className="btn ghost"
@@ -667,7 +668,7 @@ export default function App() {
           )}
 
           {/* User Profile & Sign Out */}
-          {authStatus === 'authorized' && currentUser && (
+          {!loading && authStatus === 'authorized' && currentUser && (
             <div className="flex items-center gap-2 pl-2 border-l border-[var(--line)]">
               <div className="hidden sm:flex flex-col text-right leading-tight">
                 <span className="font-bold text-xs text-[var(--text)] truncate max-w-[140px]">
@@ -699,11 +700,11 @@ export default function App() {
   };
 
   // Render based on Authentication State
-  if (authStatus === 'loading') {
+  if (authStatus === 'loading' || (authStatus === 'authorized' && kbLoading && !workbook)) {
     return (
       <div className="app-root">
-        {renderTopBar()}
-        <LoadingScreen title="Checking your access" detail="Connecting securely to your Breadfast workspace" />
+        {renderTopBar(true)}
+        <LoadingScreen title="Preparing your knowledge base" detail="Gathering the latest cases and guidance" />
       </div>
     );
   }
@@ -853,7 +854,7 @@ export default function App() {
 
         {/* Main Content Area */}
         <main className="main-content">
-          {kbLoading && (
+          {kbLoading && workbook && (
             <LoadingScreen compact title="Preparing your knowledge base" detail="Gathering the latest cases and guidance" />
           )}
 
