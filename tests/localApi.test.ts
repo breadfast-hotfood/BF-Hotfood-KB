@@ -4,6 +4,7 @@ import { SAMPLE_KB } from '../src/utils/sampleKb';
 import { toFirestoreValue, fromFirestoreValue } from '../src/utils/firestoreRest';
 import { clearWorkbookCache } from '../src/utils/kbPublish';
 import { createKBUpdateItems } from '../src/utils/kbUpdateItems';
+import { TEAMS } from '../src/utils/teams';
 
 // ---------- fake Firestore REST (documents, list via runQuery, optional 403 injection) ----------
 type Deny = (method: string, path: string) => boolean;
@@ -65,10 +66,11 @@ function makeTab(name: string, n: number) {
 }
 const wbOf = (names: string[], n = 8) => ({ fileName: 'upload.xlsx', tabs: names.map((x) => makeTab(x, n)) });
 
+
 function setup(deny?: Deny) {
   const fk = fakeFirestore(deny);
   const api = createLocalApi({ projectId: 'p', databaseId: 'd', fetchImpl: fk.fetch, sample: () => SAMPLE_KB, now: () => NOW, sleep: async () => {} });
-  const call = (method: string, path: string, authorization?: string, body?: any) => api.handle({ method, path, authorization, body });
+  const call = (method: string, path: string, authorization?: string, body?: any, teamId?: import('../src/utils/teams').TeamId) => api.handle({ method, path, authorization, body, teamId });
   return { fk, call };
 }
 let n = 0; const ok = (m: string) => { n++; console.log('  ✓', m); };
@@ -405,4 +407,24 @@ const versionsOf = async (call: any) => (await call('GET', '/api/kb/versions', t
   assert.ok(!shown.some((x) => x.versionId === 'v-failed' || x.versionId === old.versionId), 'failed and half-deleted versions are hidden');
   ok('rollback to the active or a half-deleted version is refused; the list returns every usable version with exactly one active');
 }
+// Each team has its own active version and history, including destructive operations.
+{
+  const { call } = setup();
+  const a = await call('POST', '/api/kb/upload', tok(MAIN), { parsedWorkbook: wbOf(['Rider']), fileName: 'rider.xlsx' }, 'rider');
+  const b = await call('POST', '/api/kb/upload', tok(MAIN), { parsedWorkbook: wbOf(['Survey']), fileName: 'survey.xlsx' }, 'survey');
+  assert.equal(a.status, 200); assert.equal(b.status, 200);
+  for (const team of TEAMS) {
+    const active = await call('GET', '/api/kb/active', tok(MAIN), undefined, team.id);
+    assert.equal(active.status, 200);
+    if (team.id === 'rider') assert.equal(active.json.fileName, 'rider.xlsx');
+    else if (team.id === 'survey') assert.equal(active.json.fileName, 'survey.xlsx');
+    else if (team.id !== 'chatting') assert.equal(active.json.tabs.length, 0);
+  }
+  assert.equal((await call('POST', '/api/kb/rollback', tok(MAIN), { targetVersionId: b.json.versionId }, 'rider')).status, 404);
+  assert.equal((await call('POST', '/api/kb/delete-version', tok(MAIN), { versionId: b.json.versionId }, 'rider')).status, 404);
+  assert.equal((await call('POST', '/api/kb/delete-historical', tok(MAIN), {}, 'rider')).status, 200);
+  assert.equal((await call('GET', '/api/kb/active', tok(MAIN), undefined, 'survey')).json.fileName, 'survey.xlsx');
+  ok('team versions, rollback and deletion remain isolated');
+}
+
 console.log(`\nALL ${n} TESTS PASSED`);

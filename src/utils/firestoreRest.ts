@@ -65,6 +65,8 @@ export interface CommitResult {
 }
 
 export interface ActivateVersionInput {
+  pointerPath?: string;
+  teamId?: string;
   versionId: string; fileName: string; publishedAt: string; publishedBy: string; publishedByName: string;
   totalTabs: number; totalRecords: number; totalChunks: number; versionChecksum: string;
   notificationItems: { id: string; title: string; summary: string }[];
@@ -152,10 +154,10 @@ export function createFirestoreRest(cfg: { projectId: string; databaseId: string
   async function activateVersion(input: ActivateVersionInput, token: string): Promise<CommitResult> {
     const resourceBase = `projects/${cfg.projectId}/databases/${cfg.databaseId}/documents`;
     const versionName = `${resourceBase}/kbVersions/${input.versionId}`;
-    const pointerName = `${resourceBase}/meta/kb`;
+    const pointerName = `${resourceBase}/${input.pointerPath || 'meta/kb'}`;
     const versionFields = { status: toFirestoreValue('active') };
     const pointer = {
-      activeVersionId: input.versionId, fileName: input.fileName, publishedAt: input.publishedAt,
+      ...(input.teamId ? { teamId: input.teamId } : {}), activeVersionId: input.versionId, fileName: input.fileName, publishedAt: input.publishedAt,
       publishedBy: input.publishedBy, publishedByName: input.publishedByName, totalTabs: input.totalTabs,
       totalRecords: input.totalRecords, totalChunks: input.totalChunks, versionChecksum: input.versionChecksum,
     };
@@ -165,7 +167,7 @@ export function createFirestoreRest(cfg: { projectId: string; databaseId: string
     ];
     if (input.notificationItems.length) {
       const notice = {
-        versionId: input.versionId, fileName: input.fileName, publishedAt: input.publishedAt,
+        ...(input.teamId ? { teamId: input.teamId } : {}), versionId: input.versionId, fileName: input.fileName, publishedAt: input.publishedAt,
         title: 'Knowledge Base updated', items: input.notificationItems,
       };
       writes.push({

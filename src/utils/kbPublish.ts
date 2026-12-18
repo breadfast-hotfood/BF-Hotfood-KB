@@ -1,6 +1,7 @@
 import { buildChunks, assembleTabs, verifyChunks, sha256Hex, MAX_CHUNK_BYTE_SIZE } from './kbChunks';
 import type { FirestoreRest } from './firestoreRest';
 import type { KBUpdateItem } from './kbUpdateItems';
+import { isTeamId, versionBelongsToTeam } from './teams';
 
 export class KBLoadError extends Error {
   status = 503;
@@ -16,6 +17,8 @@ export interface PublishInput {
   versionId?: string;
   now?: () => string;
   notificationItems?: KBUpdateItem[];
+  teamId?: string;
+  pointerPath?: string;
 }
 export interface PublishResult {
   ok: boolean;
@@ -52,6 +55,7 @@ export async function publishWorkbook(inp: PublishInput): Promise<PublishResult>
   // STAGE 1
   try {
     await fs.write(`kbVersions/${versionId}`, {
+      ...(inp.teamId ? { teamId: inp.teamId } : {}),
       versionId, fileName, status: 'staging', publishedAt: nowIso, publishedBy: actor.email, publishedByUid: actor.uid, publishedByName: actor.name || '',
       totalTabs: workbook.tabs.length, totalRecords, totalChunks: chunks.length, maxChunkByteSize: MAX_CHUNK_BYTE_SIZE,
       chunkChecksums, versionChecksum, tabNames: workbook.tabs.map((t: any) => t.name),
@@ -84,6 +88,7 @@ export async function publishWorkbook(inp: PublishInput): Promise<PublishResult>
   let commitResult;
   try {
     commitResult = await fs.activateVersion({
+      teamId: inp.teamId, pointerPath: inp.pointerPath,
       versionId, fileName, publishedAt: nowIso, publishedBy: actor.email, publishedByName: actor.name || '',
       totalTabs: workbook.tabs.length, totalRecords, totalChunks: chunks.length, versionChecksum,
       notificationItems: inp.notificationItems || [],
@@ -105,7 +110,9 @@ export async function publishWorkbook(inp: PublishInput): Promise<PublishResult>
   try {
     const all = await fs.listCollection('kbVersions', token, 100);
     const published = all
-      .filter((v) => v.versionId && v.versionId !== versionId && (v.status === 'published' || v.status === 'active'))
+      .filter((v) => v.versionId && v.versionId !== versionId &&
+        (!isTeamId(inp.teamId) || versionBelongsToTeam(v.versionId, inp.teamId)) &&
+        (v.status === 'published' || v.status === 'active'))
       .sort((a, b) => new Date(b.publishedAt || 0).getTime() - new Date(a.publishedAt || 0).getTime());
     if (published[0]) await fs.write(`kbVersions/${published[0].versionId}`, { status: 'published' }, token, { merge: true });
     for (const old of published.slice(3)) await fs.write(`kbVersions/${old.versionId}`, { status: 'archived' }, token, { merge: true });
@@ -117,9 +124,9 @@ export async function publishWorkbook(inp: PublishInput): Promise<PublishResult>
 const cache = new Map<string, any>();
 
 /** Loads the active workbook. Returns the sample ONLY when nothing has been published. Never silently falls back to the sample on errors. */
-export async function loadActiveWorkbook(fs: FirestoreRest, token: string | undefined, sample: () => any): Promise<any> {
+export async function loadActiveWorkbook(fs: FirestoreRest, token: string | undefined, sample: () => any, pointerPath = 'meta/kb'): Promise<any> {
   if (!token) return sample();
-  const metaRes = await fs.get('meta/kb', token);
+  const metaRes = await fs.get(pointerPath, token);
   if (metaRes.status === 404) return sample();
   if (!metaRes.found || !metaRes.data) throw new KBLoadError(`Cannot read meta/kb (HTTP ${metaRes.status}${metaRes.errorText ? ': ' + metaRes.errorText.slice(0, 160) : ''}).`);
   const meta = metaRes.data;

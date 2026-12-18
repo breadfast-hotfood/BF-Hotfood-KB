@@ -9,8 +9,10 @@ import { orderVersions, visibleVersions, deletableVersions, isDeletable, canRoll
 import { BlockedEmailsTab } from './BlockedEmailsTab';
 import { RulesSelfTestPanel } from './RulesSelfTestPanel';
 import { createKBUpdateItems } from '../utils/kbUpdateItems';
+import type { TeamId } from '../utils/teams';
 
 interface AdminPanelProps {
+  teamId: TeamId;
   currentUser: AuthUser;
   onClose: () => void;
   onShowToast: (msg: string) => void;
@@ -49,6 +51,7 @@ const whoLabel = (name?: string, email?: string): string => {
 };
 
 export const AdminPanel: React.FC<AdminPanelProps> = ({
+  teamId,
   currentUser,
   onClose,
   onShowToast,
@@ -95,7 +98,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       const token = await (window as any).__getAuthToken?.();
       if (!token) return;
 
-      const res = await fetch('/api/kb/versions', {
+      const res = await fetch(`/api/kb/versions?team=${teamId}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {
@@ -151,7 +154,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           try {
             const token = await (window as any).__getAuthToken?.();
             if (token) {
-              const res = await fetch('/api/kb/active', {
+              const res = await fetch(`/api/kb/active?team=${teamId}`, {
                 headers: { Authorization: `Bearer ${token}` },
               });
               if (res.ok) {
@@ -198,7 +201,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         return;
       }
 
-      const res = await fetch('/api/kb/upload', {
+      const res = await fetch(`/api/kb/upload?team=${teamId}`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -261,7 +264,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       const token = await (window as any).__getAuthToken?.();
       if (!token) return;
 
-      const res = await fetch('/api/kb/rollback', {
+      const res = await fetch(`/api/kb/rollback?team=${teamId}`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -274,7 +277,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       if (res.ok) {
         onShowToast(`Restored ${data.fileName} as the current version.`);
         fetchVersions();
-        const activeRes = await fetch('/api/kb/active', {
+        const activeRes = await fetch(`/api/kb/active?team=${teamId}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (activeRes.ok) {
@@ -308,7 +311,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     try {
       const token = await (window as any).__getAuthToken?.();
       if (!token) return;
-      const res = await fetch('/api/kb/delete-version', {
+      const res = await fetch(`/api/kb/delete-version?team=${teamId}`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ versionId: v.versionId }),
@@ -337,7 +340,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     try {
       const token = await (window as any).__getAuthToken?.();
       if (!token) return;
-      const res = await fetch('/api/kb/delete-historical', {
+      const res = await fetch(`/api/kb/delete-historical?team=${teamId}`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({}),

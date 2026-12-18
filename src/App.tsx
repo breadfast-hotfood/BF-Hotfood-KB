@@ -15,6 +15,8 @@ import { NotesModal } from './components/NotesModal';
 import { TableView } from './components/TableView';
 import { AdminPanel } from './components/AdminPanel';
 import { LoadingScreen } from './components/LoadingScreen';
+import { TeamPicker } from './components/TeamPicker';
+import { TEAMS, teamPointer, type TeamId } from './utils/teams';
 import { registerOrUpdateMember } from './utils/adminManagementRest';
 import { MAIN_ADMIN_EMAIL } from './utils/accessPayloads';
 import { defaultSearchScope } from './utils/searchScope';
@@ -150,6 +152,8 @@ export default function App() {
 
   // KB data state
   const [workbook, setWorkbook] = useState<Workbook | null>(null);
+  const [teamId, setTeamId] = useState<TeamId | null>(null);
+  const teamRef = useRef<TeamId | null>(null);
   const [activeTabIdx, setActiveTabIdx] = useState<number>(0);
   const [kbLoading, setKbLoading] = useState<boolean>(false);
 
@@ -209,9 +213,12 @@ export default function App() {
 
   // Loads the active KB with retries. When refreshing after a live update the current tab is kept.
   const loadKb = async (fbUser: FirebaseUser, opts: { keepTab: boolean; announce: boolean }): Promise<boolean> => {
+    const loadingTeam = teamRef.current;
+    if (!loadingTeam) return false;
     setKbError(null);
     if (!opts.announce) setKbLoading(true);
-    const result = await fetchActiveKb({ getToken: (force) => fbUser.getIdToken(force) });
+    const result = await fetchActiveKb({ getToken: (force) => fbUser.getIdToken(force) }, loadingTeam);
+    if (teamRef.current !== loadingTeam) return false;
     if (!opts.announce) setKbLoading(false);
     if (!result.ok) {
       if (!workbookRef.current) setKbError(result.message); // only surface when there is nothing to show
@@ -252,7 +259,6 @@ export default function App() {
 
     const email = (fbUser.email || '').trim().toLowerCase();
     setCurrentUser(session.user);
-    if (!workbookRef.current) setKbLoading(true);
     setAuthStatus('authorized');
 
     try {
@@ -272,7 +278,7 @@ export default function App() {
       console.warn('Post-login notice:', e);
     }
 
-    await loadKb(fbUser, { keepTab: false, announce: false });
+    if (teamRef.current) await loadKb(fbUser, { keepTab: false, announce: false });
   };
   startSessionRef.current = runSession;
 
@@ -289,6 +295,8 @@ export default function App() {
         setAuthStatus('unauthenticated');
         setCurrentUser(null);
         setWorkbook(null);
+        teamRef.current = null;
+        setTeamId(null);
         (window as any).__getAuthToken = null;
         return;
       }
@@ -300,7 +308,7 @@ export default function App() {
 
   // Live sync: the knowledge base and the user's role update without a manual refresh.
   useEffect(() => {
-    if (authStatus !== 'authorized' || !currentUser?.email) return;
+    if (authStatus !== 'authorized' || !currentUser?.email || !teamId) return;
     const fbUser = auth.currentUser;
     if (!fbUser) return;
     const email = currentUser.email.trim().toLowerCase();
@@ -310,12 +318,12 @@ export default function App() {
     const watcher = createPointerWatcher({
       // Live listener on the tiny pointer document: instant, and almost free in reads.
       subscribe: (onData, onError) =>
-        onSnapshot(doc(db, 'meta', 'kb'), snap => onData(snap.exists() ? snap.data() : null), onError),
+        onSnapshot(doc(db, ...teamPointer(teamId).split('/') as [string, string]), snap => onData(snap.exists() ? snap.data() : null), onError),
       // Fallback (listener unavailable): one cheap pointer read.
       fetchPointer: async () => {
         try {
           const token = await fbUser.getIdToken();
-          const res = await fetch('/api/kb/pointer', { headers: { Authorization: `Bearer ${token}` } });
+          const res = await fetch(`/api/kb/pointer?team=${teamId}`, { headers: { Authorization: `Bearer ${token}` } });
           if (!res.ok) return undefined;
           const j = await res.json();
           return j.activeVersionId ? j : null;
@@ -365,7 +373,7 @@ export default function App() {
     }
 
     return () => cleanups.forEach(fn => fn());
-  }, [authStatus, currentUser?.email]);
+  }, [authStatus, currentUser?.email, teamId]);
 
   // Each version keeps its own immutable announcement; acknowledgements belong only to this user.
   useEffect(() => {
@@ -387,7 +395,7 @@ export default function App() {
           updateNoticesLoadedRef.current = true;
           setUpdateNoticesReady(true);
         }
-      } else if (snapshot.docChanges().some(change => change.type === 'added')) {
+      } else if (snapshot.docChanges().some(change => change.type === 'added' && (change.doc.data().teamId || 'chatting') === teamId)) {
         playUpdateChime();
       }
     }, error => console.warn('KB update notice listener:', error.code || error.message));
@@ -396,10 +404,10 @@ export default function App() {
       if (!snapshot.metadata.fromCache) setAcknowledgementsReady(true);
     }, error => console.warn('KB update acknowledgement listener:', error.code || error.message));
     return () => { updateUnsub(); ackUnsub(); };
-  }, [authStatus, currentUser?.uid]);
+  }, [authStatus, currentUser?.uid, teamId]);
 
   const pendingKBUpdates = authStatus === 'authorized' && currentUser?.uid && updateNoticesReady && acknowledgementsReady ? kbUpdates
-    .filter(update => !acknowledgedUpdateIds.includes(update.id) && Array.isArray(update.items) && update.items.length > 0)
+    .filter(update => teamId && (update.teamId || 'chatting') === teamId && !acknowledgedUpdateIds.includes(update.id) && Array.isArray(update.items) && update.items.length > 0)
     .sort((a, b) => String(a.publishedAt || '').localeCompare(String(b.publishedAt || ''))) : [];
   const visibleKBUpdate = pendingKBUpdates[0];
   const updateGroups = visibleKBUpdate ? groupUpdateItems(visibleKBUpdate.items) : [];
@@ -634,7 +642,7 @@ export default function App() {
         {/* Action Controls */}
         <div className="topbar-actions">
           {/* Admin Center Button (Visible only to Admin / Main Admin) */}
-        {!loading && authStatus === 'authorized' && isAdminUser && (
+          {!loading && teamId && authStatus === 'authorized' && isAdminUser && (
             <button
               onClick={() => setAdminPanelOpen(true)}
               className="btn primary text-xs !py-1.5 !px-3 font-bold"
@@ -700,7 +708,7 @@ export default function App() {
   };
 
   // Render based on Authentication State
-  if (authStatus === 'loading' || (authStatus === 'authorized' && kbLoading && !workbook)) {
+  if (authStatus === 'loading' || (authStatus === 'authorized' && teamId && kbLoading && !workbook)) {
     return (
       <div className="app-root">
         {renderTopBar(true)}
@@ -767,9 +775,38 @@ export default function App() {
   }
 
   // Authorized state: Full KB rendering
+  if (!teamId) return <div className="app-root">{renderTopBar()}<TeamPicker onSelect={id => {
+    teamRef.current = id;
+    setKbLoading(true);
+    setTeamId(id);
+    const user = auth.currentUser;
+    if (user) void loadKb(user, { keepTab: false, announce: false });
+  }} /></div>;
+
+  if (!kbLoading && !workbook && kbError) return <div className="app-root">{renderTopBar(true)}
+    <main className="team-picker"><h1>Could not load this team's knowledge base</h1><p className="text-sm text-[var(--muted)]">{kbError}</p>
+      <div className="flex gap-3 mt-4"><button className="btn primary" onClick={() => { if (auth.currentUser) void loadKb(auth.currentUser, { keepTab: false, announce: false }); }}>Try again</button>
+        <button className="btn ghost" onClick={() => { teamRef.current = null; setTeamId(null); setKbError(null); }}>← Teams</button></div>
+    </main></div>;
+
+  if (!kbLoading && workbook && workbook.tabs.length === 0) return <div className="app-root">
+    {renderTopBar()}
+    <main className="team-picker"><div className="team-picker-heading"><h1>{TEAMS.find(t => t.id === teamId)?.name}</h1>
+      <p>No knowledge base has been published for this team yet.</p></div>
+      <div className="flex gap-3"><button className="btn ghost" onClick={() => { teamRef.current = null; setTeamId(null); setWorkbook(null); }}>← Teams</button>
+      {(currentUser?.role === 'Admin' || currentUser?.role === 'Main Admin') && <button className="btn primary" onClick={() => setAdminPanelOpen(true)}>Open Admin Center</button>}</div>
+    </main>
+    {currentUser && adminPanelOpen && <AdminPanel teamId={teamId} currentUser={currentUser} onClose={() => setAdminPanelOpen(false)} onShowToast={showToast}
+      onWorkbookUpdated={updated => { setWorkbook(updated); setActiveTabIdx(0); }} />}
+  </div>;
+
   return (
     <div className="app-root">
       {renderTopBar()}
+      <div className="team-switch"><button className="btn ghost" onClick={() => {
+        teamRef.current = null; setTeamId(null); setWorkbook(null); setKbError(null); setKbLoading(false);
+        setAdminPanelOpen(false); setActiveSection(null); setActiveComplaintType(null); setSearchQuery('');
+      }}>← Teams</button><span>{TEAMS.find(t => t.id === teamId)?.name}</span></div>
 
       {/* Tabs Bar */}
       {workbook && workbook.tabs.length > 0 && (
@@ -1056,6 +1093,7 @@ export default function App() {
       {/* Admin Panel Modal */}
       {currentUser && adminPanelOpen && (
         <AdminPanel
+          teamId={teamId}
           currentUser={currentUser}
           onClose={() => setAdminPanelOpen(false)}
           onShowToast={showToast}

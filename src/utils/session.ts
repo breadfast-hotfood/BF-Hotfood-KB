@@ -50,7 +50,7 @@ export type KbLoadResult =
   | { ok: true; data: { fileName: string; tabs: any[]; versionId: string; isSample: boolean } }
   | { ok: false; forbidden: boolean; message: string };
 
-export async function fetchActiveKb(deps: RetryDeps): Promise<KbLoadResult> {
+export async function fetchActiveKb(deps: RetryDeps, teamId = 'chatting'): Promise<KbLoadResult> {
   const f = deps.fetchFn ?? fetch;
   const sleep = deps.sleep ?? defaultSleep;
   const attempts = deps.attempts ?? 4;
@@ -61,7 +61,7 @@ export async function fetchActiveKb(deps: RetryDeps): Promise<KbLoadResult> {
     try {
       const token = await deps.getToken(force);
       force = false;
-      const res = await f('/api/kb/active', { headers: { Authorization: `Bearer ${token}` } });
+      const res = await f(`/api/kb/active?team=${encodeURIComponent(teamId)}`, { headers: { Authorization: `Bearer ${token}` } });
       let data: any = null;
       try { data = await res.json(); } catch { data = null; }
       if (res.ok && data && Array.isArray(data.tabs)) return { ok: true, data };
